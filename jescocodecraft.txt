@@ -1,0 +1,343 @@
+<?php
+/**
+ * Plugin Name: Jesco and CodeCraft Order Pusher
+ * Description: Pushes WooCommerce orders - MTN via Jesco API, iShare/BigTime/Telecel via CodeCraft API.
+ * Version: 1.1
+ * Author: RK Services
+ */
+
+if (!defined('ABSPATH')) exit;
+
+class Jesco_CodeCraft_Order_Pusher {
+
+    // Jesco API credentials (for MTN)
+    private $jesco_base_url = 'https://jesscostore.com/api/v1';
+    private $jesco_api_key = 'jsk_85y13fyYC1wb2si8zqWbNLRqHsagDqycd0KLZtCG'; // Replace with actual Jesco API key
+    
+    // CodeCraft API credentials (for iShare, BigTime, Telecel)
+    private $codecraft_api_key = '250905051915-|9zeDO-YdLmuU-rCa?vb-TqFnqX-TcWFy3';
+    private $codecraft_client_email = 'ammababaah@gmail.com';
+
+    public function __construct() {
+        add_action('woocommerce_order_status_processing', array($this, 'push_order_to_api'));
+        add_action('admin_notices', array($this, 'show_debug_log'));
+    }
+    
+    public function show_debug_log() {
+        if (!current_user_can('manage_options')) return;
+        
+        $logs = get_option('jesco_codecraft_debug_logs', array());
+        if (empty($logs)) return;
+        
+        echo '<div class="notice notice-info is-dismissible"><p><strong>Jesco CodeCraft API Debug Log:</strong></p><pre style="background:#f8f8f8;padding:10px;overflow:auto;max-height:300px;">';
+        foreach ($logs as $log) {
+            echo htmlspecialchars($log) . "\n";
+        }
+        echo '</pre><p><a href="' . admin_url('admin.php?page=wc-settings&tab=advanced&section=&clear_jesco_logs=1') . '" class="button">Clear Logs</a></p></div>';
+        
+        if (isset($_GET['clear_jesco_logs'])) {
+            delete_option('jesco_codecraft_debug_logs');
+            wp_redirect(remove_query_arg('clear_jesco_logs'));
+            exit;
+        }
+    }
+
+    public function push_order_to_api($order_id) {
+        $order = wc_get_order($order_id);
+        $this->log('Processing order #' . $order_id);
+        
+        $existing_txn = $order->get_meta('_external_transaction_id');
+        if ($existing_txn) {
+            $this->log('Order #' . $order_id . ' already processed, skipping');
+            return;
+        }
+        
+        $items = $order->get_items();
+        $this->log('Order has ' . count($items) . ' items');
+
+        foreach ($items as $item_id => $item) {
+            $product_name = $item->get_name();
+            
+            $beneficiary_phone = '';
+            $possible_keys = [' beneficiary number', 'beneficiary number', 'beneficiary', 'beneficiary_number', 'beneficiary_phone', 'ENTER NUMBER', 'enter_beneficiary_number'];
+            
+            foreach ($possible_keys as $key) {
+                $value = $item->get_meta($key, true);
+                if (!empty($value)) {
+                    $beneficiary_phone = $value;
+                    break;
+                }
+            }
+            
+            $shared_bundle = $this->get_bundle_size_from_product($product_name);
+            $network_id = $this->get_network_id_from_product($product_name);
+            
+            if (empty($beneficiary_phone) || !$network_id || !$shared_bundle) {
+                $this->log('Missing required data for item: ' . $product_name);
+                continue;
+            }
+
+            // Route based on network
+            if ($network_id === 3) {
+                // MTN - use Jesco API
+                $this->process_jesco_order($order, $beneficiary_phone, $network_id, $shared_bundle, $product_name);
+            } else {
+                // iShare, BigTime, Telecel - use CodeCraft API
+                $this->process_codecraft_order($order, $beneficiary_phone, $network_id, $shared_bundle, $product_name);
+            }
+        }
+    }
+
+    private function process_jesco_order($order, $beneficiary_phone, $network_id, $shared_bundle, $product_name) {
+        $endpoint = $this->jesco_base_url . '/purchase';
+        $packageId = $this->getJescoPackageId($shared_bundle);
+        
+        if (!$packageId) {
+            $this->log('Could not map bundle size to Jesco package: ' . $shared_bundle);
+            $order->add_order_note('Jesco mapping error: Invalid package size');
+            return;
+        }
+        
+        $payload = array(
+            'package' => $packageId,
+            'phone' => $this->format_phone($beneficiary_phone),
+            'reference' => 'ORDER_' . $order->get_id() . '_' . time(),
+            'meta' => array(
+                'order_id' => $order->get_id(),
+                'customer_id' => $order->get_customer_id()
+            )
+        );
+        
+        $this->log('Sending MTN order to Jesco API: ' . json_encode($payload));
+
+        $response = wp_remote_post($endpoint, array(
+            'headers' => array(
+                'Authorization' => 'Bearer ' . $this->jesco_api_key,
+                'Accept' => 'application/json',
+                'Content-Type' => 'application/json'
+            ),
+            'body' => json_encode($payload),
+            'timeout' => 30
+        ));
+
+        if (is_wp_error($response)) {
+            $this->log('Jesco API Error: ' . $response->get_error_message());
+            $order->add_order_note('Jesco API Error: ' . $response->get_error_message());
+        } else {
+            $status_code = wp_remote_retrieve_response_code($response);
+            $body = wp_remote_retrieve_body($response);
+            $this->log('Jesco API Response: ' . $body);
+            $this->process_jesco_response($order, $status_code, $body, $product_name);
+        }
+    }
+
+    private function process_codecraft_order($order, $beneficiary_phone, $network_id, $shared_bundle, $product_name) {
+        $network = $this->get_codecraft_network($product_name);
+        $endpoint = $this->get_codecraft_endpoint($network);
+        $reference_id = $this->generate_reference_id();
+        $gig = (int)($shared_bundle / 1000); // Convert MB to GB
+        
+        $payload = array(
+            'agent_api' => $this->codecraft_api_key,
+            'recipient_number' => $this->format_phone($beneficiary_phone),
+            'gig' => (string)$gig,
+            'reference_id' => $reference_id,
+            'client_email' => $this->codecraft_client_email
+        );
+        
+        // Add network and customer details (not needed for AT_BIGTIME)
+        if ($network !== 'AT_BIGTIME') {
+            $payload['network'] = $network;
+            $payload['customer_name'] = trim($order->get_billing_first_name() . ' ' . $order->get_billing_last_name());
+            $payload['customer_tel'] = $order->get_billing_phone() ?: $beneficiary_phone;
+        } else {
+            $payload['network'] = 'AT';
+        }
+        
+        $this->log('Sending CodeCraft order: ' . json_encode($payload));
+        $this->log('CodeCraft Endpoint: ' . $endpoint);
+        $this->log('Network determined: ' . $network);
+
+        $response = wp_remote_post($endpoint, array(
+            'headers' => array(
+                'Content-Type' => 'application/json'
+            ),
+            'body' => json_encode($payload),
+            'timeout' => 30
+        ));
+
+        if (is_wp_error($response)) {
+            $this->log('CodeCraft API Error: ' . $response->get_error_message());
+            $order->add_order_note('CodeCraft API Error: ' . $response->get_error_message());
+        } else {
+            $status_code = wp_remote_retrieve_response_code($response);
+            $body = wp_remote_retrieve_body($response);
+            $this->log('CodeCraft API Response: ' . $body);
+            $this->process_codecraft_response($order, $status_code, $body, $product_name, $reference_id, $network);
+        }
+    }
+
+    private function process_jesco_response($order, $status_code, $body, $product_name) {
+        if ($status_code === 200) {
+            $response_data = json_decode($body, true);
+            
+            if (isset($response_data['success']) && $response_data['success'] === true && isset($response_data['data'])) {
+                $purchaseData = $response_data['data'];
+                $jescoPurchaseId = isset($purchaseData['id']) ? $purchaseData['id'] : null;
+                
+                if ($jescoPurchaseId) {
+                    $order->update_meta_data('_external_transaction_id', $jescoPurchaseId);
+                    $order->save();
+                    $order->add_order_note('Jesco MTN order processed. Purchase ID: ' . $jescoPurchaseId);
+                    $this->log('SUCCESS: Jesco purchase ID ' . $jescoPurchaseId);
+                } else {
+                    $order->add_order_note('Jesco MTN order processed successfully');
+                    $this->log('SUCCESS: Jesco order processed but no purchase ID');
+                }
+            } else {
+                $error_msg = isset($response_data['message']) ? $response_data['message'] : 'Unknown error';
+                $order->add_order_note('Jesco API Error: ' . $error_msg);
+                $this->log('Jesco API Error: ' . $error_msg);
+            }
+        } else {
+            $this->log('Jesco API HTTP Error: ' . $status_code);
+            $order->add_order_note('Jesco API HTTP Error: ' . $status_code);
+        }
+    }
+
+    private function process_codecraft_response($order, $status_code, $body, $product_name, $reference_id, $network) {
+        if ($status_code === 200) {
+            $response_data = json_decode($body, true);
+            
+            if (isset($response_data['status']) && $response_data['status'] === 'success') {
+                $order->update_meta_data('_external_transaction_id', $reference_id);
+                $order->save();
+                $order->add_order_note('CodeCraft ' . $network . ' order processed. Reference ID: ' . $reference_id);
+                $this->log('SUCCESS: CodeCraft reference ID ' . $reference_id);
+            } else {
+                $error_msg = isset($response_data['message']) ? $response_data['message'] : 'Unknown error';
+                $order->add_order_note('CodeCraft API Error: ' . $error_msg);
+            }
+        }
+    }
+
+    private function get_bundle_size_from_product($product_name) {
+        $product_name = strtolower($product_name);
+        
+        if (preg_match('/(\d+(?:\.\d+)?)\s*gb/i', $product_name, $matches)) {
+            return floatval($matches[1]) * 1000;
+        }
+        if (preg_match('/(\d+)\s*mb/i', $product_name, $matches)) {
+            return intval($matches[1]);
+        }
+        
+        return null;
+    }
+
+    private function get_network_id_from_product($product_name) {
+        $product_name = strtolower($product_name);
+        
+        if (strpos($product_name, 'mtn') !== false) return 3;
+        if (strpos($product_name, 'ishare') !== false || strpos($product_name, 'airtel') !== false) return 1;
+        if (strpos($product_name, 'bigtime') !== false) return 2;
+        if (strpos($product_name, 'telecel') !== false) return 4;
+        
+        return null;
+    }
+
+    private function get_codecraft_network($product_name) {
+        $product_name = strtolower($product_name);
+        
+        if (stripos($product_name, 'telecel') !== false) {
+            return 'TELECEL';
+        } elseif (stripos($product_name, 'bigtime') !== false) {
+            return 'AT_BIGTIME';
+        } elseif (stripos($product_name, 'airteltigo') !== false || stripos($product_name, 'at') !== false) {
+            return 'AT';
+        }
+        
+        return null;
+    }
+
+    private function get_codecraft_endpoint($network) {
+        if ($network === 'AT_BIGTIME') {
+            return 'https://api.codecraftnetwork.com/api/special.php';
+        }
+        
+        return 'https://api.codecraftnetwork.com/api/initiate.php';
+    }
+
+    private function format_phone($phone) {
+        $phone = preg_replace('/[^0-9]/', '', $phone);
+        
+        // For Jesco API - keep 0 prefix format
+        if (strlen($phone) == 10 && substr($phone, 0, 1) == '0') {
+            return $phone;
+        }
+        
+        if (strlen($phone) == 9) {
+            return '0' . $phone;
+        }
+        
+        return $phone;
+    }
+
+    private function generate_reference_id() {
+        return strtoupper(
+            $this->random_string(5) . '-' . 
+            $this->random_string(5) . '-' . 
+            $this->random_string(6) . '-' . 
+            $this->random_string(5) . '-' . 
+            wp_rand(10000, 99999)
+        );
+    }
+    
+    private function random_string($length) {
+        $characters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+        $result = '';
+        for ($i = 0; $i < $length; $i++) {
+            $result .= $characters[wp_rand(0, strlen($characters) - 1)];
+        }
+        return $result;
+    }
+    
+    private function getJescoPackageId($shared_bundle) {
+        $gig = $shared_bundle / 1000;
+        $size = strtolower($gig . 'gb');
+        
+        $packageMap = array(
+            '1gb' => 'MTN11-1GB',
+            '2gb' => 'MTN11-2GB',
+            '3gb' => 'MTN11-3GB',
+            '4gb' => 'MTN11-4GB',
+            '5gb' => 'MTN11-5GB',
+            '6gb' => 'MTN11-6GB',
+            '7gb' => 'MTN11-7GB',
+            '8gb' => 'MTN11-8GB',
+            '9gb' => 'MTN11-9GB',
+            '10gb' => 'MTN11-10GB',
+            '15gb' => 'MTN11-15GB',
+            '20gb' => 'MTN11-20GB',
+            '25gb' => 'MTN11-25GB',
+            '30gb' => 'MTN11-30GB',
+            '40gb' => 'MTN11-40GB',
+            '50gb' => 'MTN11-50GB',
+            '100gb' => 'MTN11-100GB'
+        );
+        
+        return isset($packageMap[$size]) ? $packageMap[$size] : null;
+    }
+
+    private function log($message) {
+        $logs = get_option('jesco_codecraft_debug_logs', array());
+        $logs[] = date('Y-m-d H:i:s') . ' - ' . $message;
+        
+        if (count($logs) > 100) {
+            $logs = array_slice($logs, -50);
+        }
+        
+        update_option('jesco_codecraft_debug_logs', $logs);
+    }
+}
+
+new Jesco_CodeCraft_Order_Pusher();

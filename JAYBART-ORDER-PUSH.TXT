@@ -1,0 +1,156 @@
+<?php
+/**
+ * Plugin Name: JayBart Order Pusher
+ * Description: Pushes WooCommerce orders to the Foster Console API.
+ * Version: 1.1
+ * Author: JayBart Services
+ */
+
+if (!defined('ABSPATH')) exit;
+
+class JayBart_Order_Pusher {
+
+    private $base_url = 'https://agent.jaybartservices.com/api/v1';
+    private $api_key = '52af14720c7d0f7cef6dca2e09986676fd12c177'; // Replace this with your actual API key
+
+    public function __construct() {
+        // API integration
+        add_action('woocommerce_order_status_processing', array($this, 'push_order_to_api'));
+        
+        // Add admin notice for debugging
+        add_action('admin_notices', array($this, 'show_debug_log'));
+    }
+    
+    public function show_debug_log() {
+        if (!current_user_can('manage_options')) return;
+        
+        $logs = get_option('jaybart_api_debug_logs', array());
+        if (empty($logs)) return;
+        
+        echo '<div class="notice notice-info is-dismissible"><p><strong>JayBart API Debug Log:</strong></p><pre style="background:#f8f8f8;padding:10px;overflow:auto;max-height:300px;">';
+        foreach ($logs as $log) {
+            echo htmlspecialchars($log) . "\n";
+        }
+        echo '</pre><p><a href="' . admin_url('admin.php?page=wc-settings&tab=advanced&section=&clear_jaybart_logs=1') . '" class="button">Clear Logs</a></p></div>';
+        
+        if (isset($_GET['clear_jaybart_logs'])) {
+            delete_option('jaybart_api_debug_logs');
+            wp_redirect(remove_query_arg('clear_jaybart_logs'));
+            exit;
+        }
+    }
+
+    public function push_order_to_api($order_id) {
+        $order = wc_get_order($order_id);
+        $this->log('Processing order #' . $order_id);
+        
+        // Process each item separately
+        $items = $order->get_items();
+        $this->log('Order has ' . count($items) . ' items');
+
+        foreach ($items as $item_id => $item) {
+            $this->log('Processing item: ' . $item->get_name());
+            
+            $product_name = $item->get_name();
+            $beneficiary_phone = $item->get_meta('Beneficiary', true);
+            $shared_bundle = $this->get_bundle_size_from_product($product_name);
+            $network_id = $this->get_network_id_from_product($product_name);
+            
+            $this->log('Item: ' . $product_name . ', Beneficiary: ' . $beneficiary_phone . ', Bundle: ' . $shared_bundle . ', Network ID: ' . $network_id);
+
+            if (empty($beneficiary_phone)) {
+                $this->log('No beneficiary phone found for item, skipping');
+                continue;
+            }
+
+            if (!$network_id || !$shared_bundle) {
+                $this->log("Missing required order data for order #$order_id, item #$item_id");
+                continue;
+            }
+
+            $endpoint = $this->base_url . '/buy-other-package';
+            $payload = array(
+                'recipient_msisdn' => $this->format_phone($beneficiary_phone),
+                'network_id' => $network_id,
+                'shared_bundle' => $shared_bundle
+            );
+            
+            // Log what we're sending
+            $this->log('Endpoint: ' . $endpoint);
+            $this->log('Sending to API: ' . json_encode($payload));
+
+            $response = wp_remote_post($endpoint, array(
+                'headers' => array(
+                    'x-api-key' => $this->api_key,
+                    'Accept' => 'application/json',
+                    'Content-Type' => 'application/json'
+                ),
+                'body' => json_encode($payload),
+                'timeout' => 30
+            ));
+
+            // Log response
+            if (is_wp_error($response)) {
+                $this->log('API Error: ' . $response->get_error_message());
+            } else {
+                $status_code = wp_remote_retrieve_response_code($response);
+                $body = wp_remote_retrieve_body($response);
+                $this->log('API Response Code: ' . $status_code);
+                $this->log('API Response: ' . $body);
+            }
+        }
+    }
+    
+    private function format_phone($phone) {
+        $phone = preg_replace('/[^0-9]/', '', $phone);
+        
+        if (strlen($phone) == 10 && substr($phone, 0, 1) == '0') {
+            return $phone;
+        }
+        
+        return $phone;
+    }
+    
+    private function get_bundle_size_from_product($product_name) {
+        // Extract GB value from product name (e.g., "2GB" or "1GB")
+        if (preg_match('/(\d+)\s*gb/i', $product_name, $matches)) {
+            return (int)$matches[1] * 1000; // Convert GB to MB
+        }
+        
+        return 1000; // Default 1GB in MB
+    }
+    
+    private function get_network_id_from_product($product_name) {
+        $product_name = strtolower($product_name);
+        
+        if (stripos($product_name, 'mtn') !== false) {
+            return 3; // MTN
+        } elseif (stripos($product_name, 'telecel') !== false) {
+            return 2; // Telecel
+        } elseif (stripos($product_name, 'airteltigo') !== false || stripos($product_name, 'airtel') !== false || stripos($product_name, 'tigo') !== false) {
+            return 1; // AirtelTigo
+        } elseif (stripos($product_name, 'bigtime') !== false) {
+            return 4; // BIGTIME DATA- TIGO
+        }
+        
+        return 3; // Default to MTN
+    }
+    
+    private function log($message) {
+        // Log to error log
+        error_log($message);
+        
+        // Store in database for admin display
+        $logs = get_option('jaybart_api_debug_logs', array());
+        $logs[] = date('[Y-m-d H:i:s] ') . $message;
+        
+        // Keep only the last 100 logs
+        if (count($logs) > 100) {
+            $logs = array_slice($logs, -100);
+        }
+        
+        update_option('jaybart_api_debug_logs', $logs);
+    }
+}
+
+new JayBart_Order_Pusher();
